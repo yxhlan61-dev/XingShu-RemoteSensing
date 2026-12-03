@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+checkpoints/
+datasets/
+results/
+third_party/
+*.log
+.env
+.env.*
+!.env.example

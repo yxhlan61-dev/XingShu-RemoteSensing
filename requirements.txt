@@ -1,0 +1,9 @@
+# Install CUDA PyTorch and torchvision with the command in README.md first.
+numpy==2.4.2
+Pillow==12.1.1
+transformers==4.57.6
+ftfy==6.3.1
+regex==2026.1.15
+tqdm==4.67.3
+scikit-image==0.26.0
+setuptools==78.1.0
