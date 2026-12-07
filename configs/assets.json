@@ -1,26 +1,46 @@
 {
-  "caption": {
-    "path": "checkpoints/BEST_checkpoint_ViT-B_32.pth.tar",
-    "url": "https://huggingface.co/lcybuaa/PromptCC/resolve/1ce7639347b49b35693c6c6483eca65455c677d8/BEST_checkpoint_ViT-B_32.pth.tar",
-    "bytes": 3264609773,
-    "sha256": "8f0917926f1771775b1ba923c23f787ae63f3ba004f7cc28811a1bea48a5e34f"
+  "pythia-14m": {
+    "repo": "EleutherAI/pythia-14m",
+    "revision": "f1545025bb394553a7f4e547db0874886f05ef9c",
+    "checkpoint": "step143000",
+    "directory": "models/pythia-14m",
+    "type": "model",
+    "files": [
+      "config.json",
+      "generation_config.json",
+      "model.safetensors",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ]
   },
-  "classification": {
-    "path": "checkpoints/cls_model.pth.tar",
-    "url": "https://huggingface.co/lcybuaa/PromptCC/resolve/1ce7639347b49b35693c6c6483eca65455c677d8/cls_model.pth.tar",
-    "bytes": 855329975,
-    "sha256": "5b6611cee0d708a101acbd43eaf199cf460c74bf399f74e76df00f72d4d8e060"
+  "distilgpt2": {
+    "repo": "distilbert/distilgpt2",
+    "revision": "2290a62682d06624634c1f46a6ad5be0f47f38aa",
+    "directory": "models/distilgpt2",
+    "type": "model",
+    "files": [
+      "README.md",
+      "config.json",
+      "generation_config.json",
+      "model.safetensors",
+      "merges.txt",
+      "tokenizer.json",
+      "tokenizer_config.json",
+      "vocab.json"
+    ]
   },
-  "dataset": {
-    "path": "datasets/Levir-CC-dataset.zip",
-    "url": "https://huggingface.co/datasets/lcybuaa/LEVIR-CC/resolve/881887bfc8a0f856f9059bcedf74c388e0d92ad7/Levir-CC-dataset.zip",
-    "bytes": 2683666867,
-    "sha256": "e05d38c0fdfda8c9b2048d314e5f95974d8b81e1b9f83f107acc39d55015e130"
-  },
-  "torch-wheel": {
-    "path": "checkpoints/wheels/torch-2.10.0+cu128-cp314-cp314-win_amd64.whl",
-    "url": "https://download-r2.pytorch.org/whl/cu128/torch-2.10.0%2Bcu128-cp314-cp314-win_amd64.whl",
-    "bytes": 2886130720,
-    "sha256": "c57017ca29e62271e362fdeee7d20070e254755a5148b30b553d8a10fc83c7ef"
+  "wikitext-2-raw": {
+    "repo": "Salesforce/wikitext",
+    "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+    "configuration": "wikitext-2-raw-v1",
+    "directory": "datasets/wikitext-2-raw",
+    "type": "dataset",
+    "files": [
+      "README.md",
+      "wikitext-2-raw-v1/train-00000-of-00001.parquet",
+      "wikitext-2-raw-v1/validation-00000-of-00001.parquet",
+      "wikitext-2-raw-v1/test-00000-of-00001.parquet"
+    ]
   }
 }
