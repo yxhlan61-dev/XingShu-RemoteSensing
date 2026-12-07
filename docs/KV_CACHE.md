@@ -22,3 +22,5 @@ Transformers 4.57.6 在本实验中为 GPT-NeoX 和 GPT-2 都返回 `DynamicCach
 - `evaluate_cached(..., hook=...)` 将 `CacheHook` 传给 `incremental`。事件有 `after_prefill`、`before_decode`、`after_decode`，同时提供批内样本 ID 和步号。首个 Decode 编号为 0，Prefill 事件编号为 −1。自然解码实测当前值的读取点为 `before_decode`。
 - `StorageLayout` 描述形状、dtype 和字节顺序，`TensorCodec` 约定编码缓冲区的进入和返回方式，`DecodeStatus` 记录检测、纠正和不可纠正计数。事件处理方可用该契约串联存储实验与 Golden Run。
 - 注入对照使用 `cache_samples.jsonl` 匹配样本和真实目标。完整 logits 选用 `--save-logits` 落盘，未来可按样本和步计算 KL。
+
+已完成的 BF16 单比特注入及复跑命令见 [BF16 KV Cache 单比特注入实验报告](BF16_KV_FAULTS.md)。
