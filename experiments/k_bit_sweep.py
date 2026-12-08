@@ -67,18 +67,23 @@ def golden_steps(model, inputs, targets, snapshot):
     return references
 
 
-def evaluate(model, inputs, targets, cache, golden):
-    # 每批逐步累计有效预测数、KL 总和、Top-1 改变数和配对 NLL 差总和。
-    stats = torch.zeros((inputs.shape[0], 4), device=inputs.device, dtype=torch.float64)
-    for logits, target, (log_p, p, first, gold_log_target) in zip(
+def evaluate(model, inputs, targets, cache, golden, keep_steps=False):
+    # 每行只评估一个故障。逐步结果可用于在 K/V 同时有效的目标上配对比较。
+    shape = (inputs.shape[0], HORIZON, 4) if keep_steps else (inputs.shape[0], 4)
+    stats = torch.zeros(shape, device=inputs.device, dtype=torch.float64)
+    for step, (logits, target, (log_p, p, first, gold_log_target)) in enumerate(zip(
         suffix_logits(model, inputs, cache), targets, golden
-    ):
+    )):
         finite = logits.isfinite().all(dim=-1)
         log_q = logits.float().log_softmax(-1)
         kl = (p * (log_p - log_q)).sum(dim=-1).clamp_min(0)
         delta = gold_log_target - log_q[:, target]
         values = torch.stack((finite, kl, logits.argmax(-1).ne(first), delta), dim=-1)
-        stats += torch.where(finite.unsqueeze(-1), values, 0)
+        masked = torch.where(finite.unsqueeze(-1), values, 0)
+        if keep_steps:
+            stats[:, step] = masked
+        else:
+            stats += masked
     if not bool(stats.isfinite().all()):
         raise RuntimeError("有效位置出现不可表示的统计量")
     return stats.cpu().numpy()
@@ -94,40 +99,44 @@ def prepare_window(model, sequence, batch_size):
     return snapshot, inputs, targets, golden
 
 
-def sweep_window(model, window, cache_token):
+def sweep_window(model, window, cache_token, *, kind="key", bits=range(BITS), keep_steps=False):
+    # 地址轴按 head × head_dim 展平。缓存位置参数从 0 开始。
     snapshot, inputs, targets, golden = window
     batch_size = inputs.shape[0]
-    key = CacheView(snapshot).tensor(ANCHOR_LAYER, "key")
-    if key.dtype != torch.bfloat16 or (key.shape[1], key.shape[3]) != (12, 64):
-        raise RuntimeError(f"预期 DistilGPT2 BF16 K Cache [1,12,S,64]，收到 {key.shape} / {key.dtype}")
-    original = key[0, :, cache_token, :].view(torch.int16).reshape(-1)
+    tensor = CacheView(snapshot).tensor(ANCHOR_LAYER, kind)
+    if tensor.dtype != torch.bfloat16 or (tensor.shape[1], tensor.shape[3]) != (12, 64):
+        raise RuntimeError(f"预期 DistilGPT2 BF16 缓存 [1,12,S,64]，收到 {tensor.shape} / {tensor.dtype}")
+    original = tensor[0, :, cache_token, :].view(torch.int16).reshape(-1)
     addresses = torch.arange(original.numel(), device=inputs.device)
     if addresses.numel() % batch_size:
         raise ValueError("批大小必须整除 768，保证每个试验及其基线使用相同批次形状")
     rows = torch.arange(batch_size, device=inputs.device)
-    measured = np.empty((BITS, addresses.numel(), 4), dtype=np.float64)
-    damaged_words = np.empty((BITS, addresses.numel()), dtype=np.uint16)
-    for bit in range(BITS):
+    metrics_shape = (HORIZON, 4) if keep_steps else (4,)
+    measured = np.empty((len(bits), addresses.numel(), *metrics_shape), dtype=np.float64)
+    damaged_words = np.empty((len(bits), addresses.numel()), dtype=np.uint16)
+    member = "keys" if kind == "key" else "values"
+    for bit_index, bit in enumerate(bits):
         for start in range(0, addresses.numel(), batch_size):
             part = slice(start, start + batch_size)
             flat = addresses[part]
-            coordinates = (rows, flat // key.shape[3], cache_token, flat % key.shape[3])
+            coordinates = (rows, flat // tensor.shape[3], cache_token, flat % tensor.shape[3])
             altered, _ = flip_storage(original[part], bit, encoded=False)
             cache = repeated_cache(snapshot, batch_size)
-            # 只物化要写入的 K 张量，确保每行各翻一位且彼此隔离。
+            # 只物化要写入的缓存张量，确保每行各翻一位且彼此隔离。
             layer = cache.layers[ANCHOR_LAYER]
-            layer.keys = layer.keys.contiguous()
-            words = layer.keys.view(torch.int16)
+            writable = getattr(layer, member).contiguous()
+            setattr(layer, member, writable)
+            words = writable.view(torch.int16)
             words[coordinates] = altered
             # 每行只写一个 BF16 数据字，读取完整后续预测并释放该批次缓存。
-            measured[bit, part, :] = evaluate(model, inputs, targets, cache, golden)
-            damaged_words[bit, part] = altered.cpu().numpy().view(np.uint16)
-            del words, cache
+            measured[bit_index, part] = evaluate(model, inputs, targets, cache, golden, keep_steps)
+            damaged_words[bit_index, part] = altered.cpu().numpy().view(np.uint16)
+            del words, writable, cache
     return original.cpu().numpy().view(np.uint16), damaged_words, measured
 
 
-@torch.inference_mode()
-def run(output, batch_size, device_name, reuse_first):
+def load_experiment(batch_size, device_name):
+    # 读取与上一轮相同的模型、缓存设置、WikiText 分词流和固定窗口起点。
     settings = replace(Settings(**{
         **read_config(ROOT / "configs" / "defaults.yaml"),
         **read_config(ROOT / "configs" / "distilgpt2.yaml")
@@ -144,11 +153,20 @@ def run(output, batch_size, device_name, reuse_first):
         "settings": asdict(settings), "architecture": architecture(model, tokenizer),
         "environment": runtime_info(device), "model_revision": model_asset["revision"],
         "dataset_revision": dataset_asset["revision"], "input_starts": offsets,
-        "layer": ANCHOR_LAYER, "kind": "key", "cache_positions_one_based": list(CACHE_POSITIONS),
+        "layer": ANCHOR_LAYER,
         "event_after_input": ANCHOR_EVENT, "target_tokens_one_based": [ANCHOR_EVENT + 2, ANCHOR_EVENT + 1 + HORIZON],
-        "horizon": HORIZON, "bits": list(range(BITS)), "reused_positions": [1] if reuse_first else [],
-        "stats_columns": ["valid_count", "kl_sum", "top1_changes", "delta_nll_sum"],
+        "horizon": HORIZON,
     }
+    return model, stream, device, config
+
+
+@torch.inference_mode()
+def run(output, batch_size, device_name, reuse_first):
+    model, stream, device, config = load_experiment(batch_size, device_name)
+    offsets = config["input_starts"]
+    config.update(kind="key", cache_positions_one_based=list(CACHE_POSITIONS),
+                  bits=list(range(BITS)), reused_positions=[1] if reuse_first else [],
+                  stats_columns=["valid_count", "kl_sum", "top1_changes", "delta_nll_sum"])
     output.mkdir(parents=True, exist_ok=True)
     config_path = output / "config.json"
     if config_path.exists():
