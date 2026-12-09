@@ -53,13 +53,11 @@
 | Pythia-14M | 6,400 | 321,945,600 | 6,399 | 1.670e-02 | 2.320e-04 | 3.030e-03 | 0 |
 | DistilGPT2 | 6,400 | 321,644,800 | 6,400 | 2.422e-04 | 1.585e-05 | 6.151e-05 | 0 |
 
-FP32 正式实验使用逐元素判据 `|缓存 − 并行| ≤ atol + rtol × |并行|`，相对容差都为 1e−4，Pythia-14M 的绝对容差为 0.05，DistilGPT2 为 0.001。阈值在完整测试运行前根据独立 validation 划分的 20 个固定样本确定。两次正式运行均按同一阈值检查，指标记录保留逐元素越限数和实际误差。 [Pythia 校准](../results/calibration-pythia-14m-fp32/metrics.json) · [DistilGPT2 校准](../results/calibration-distilgpt2-fp32/metrics.json)
+FP32 正式实验使用逐元素判据 `|缓存 − 并行| ≤ atol + rtol × |并行|`，相对容差都为 1e−4，Pythia-14M 的绝对容差为 0.05，DistilGPT2 为 0.001。阈值在完整测试运行前根据独立 validation 划分的 20 个固定样本确定，指标记录保留逐元素越限数和实际误差。
 
 Pythia-14M 在样本 91 的第 49 步出现一次 Top-1 分歧（均为零基索引）。并行和增量模式的胜出 logit 分别领先 7.629e-05 和 8.011e-05，两条推理路径各选中了不同候选。 [逐候选 logits](../results/golden-comparison/top1_disagreements.json)
 
-### 初始排查和低精度运行
-
-首次 Pythia 冒烟测试触发 NeoX 连续空白 AddedToken 的字节映射错误。修正后，各 split 按完整 token 流逐字节校验原始文本。初始 FP32 的绝对和相对容差均使用 1e−4，冒烟对照超过该阈值。检查了 SDPA、eager 和 SDPA math 路径，Pythia 的差异均可复现。在 CPU 上用同一批 4 个 validation 样本对照时，Pythia 的最大 logits 差由 FP32 的 1.689e-02 降到 FP64 的 2.420e-11，两种精度均为 256/256 个 Top-1 一致。这支持将主要差异归因于分批矩阵运算及后续层放大的有限精度舍入。
+### 不同精度的并行与缓存对照
 
 | 模型 | validation 精度 | 最大 logits 绝对差 | 最大目标 NLL 绝对差 | Top-1 一致率 | NaN/Inf 元素 | 缓存字节/序列/token |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -72,17 +70,11 @@ Pythia-14M 在样本 91 的第 49 步出现一次 Top-1 分歧（均为零基索
 
 FP16 和 BF16 在两套模型上均完成 1,280 个 validation 目标的推理，缓存容量为 FP32 的一半。表中的误差反映同一精度下并行和增量两条路径的差异。尤其是 Pythia 的 BF16 同上下文一致性低于 FP32，后续按精度、模型和推理路径分别建立故障对照。
 
-## 复验与原始记录
+## 两次正式运行的吞吐量
 
-- Pythia-14M 在两次独立进程运行中的任务指标完全一致。逐窗 NLL 和 Top-5 指纹、逐样本目标及预测、增量 logits SHA-256 与汇总评价逐项匹配。计时和显存性能字段独立记录。 [主运行](../results/golden-pythia/metrics.json) · [复验运行](../results/golden-pythia-repeat/metrics.json) · [逐项复验 JSON](../results/check-pythia.json)
-- DistilGPT2 在两次独立进程运行中的任务指标完全一致。逐窗 NLL 和 Top-5 指纹、逐样本目标及预测、增量 logits SHA-256 与汇总评价逐项匹配。计时和显存性能字段独立记录。 [主运行](../results/golden-distilgpt2/metrics.json) · [复验运行](../results/golden-distilgpt2-repeat/metrics.json) · [逐项复验 JSON](../results/check-distilgpt2.json)
+Pythia-14M 两次 Decode 吞吐量分别为 78.8 和 84.9 token/s。DistilGPT2 两次 Decode 吞吐量分别为 134.6 和 48.8 token/s。两模型在两次运行中的任务指标各自一致，吞吐排序则发生变化。速度表与图采用第一次正式运行的实测值。
 
-Pythia-14M 两次 Decode 吞吐量分别为 78.8 和 84.9 token/s。DistilGPT2 两次 Decode 吞吐量分别为 134.6 和 48.8 token/s。两模型的吞吐排序在复验中发生变化。速度表与图使用第一次正式运行的实测值。
-
-- CUDA 冒烟另以批大小 2 运行 3 个固定样本，并验证最后一个批次的处理和逐样本 safetensors 落盘。 [Pythia-14M](../results/cuda-smoke-pythia/metrics.json) · [DistilGPT2](../results/cuda-smoke-distilgpt2/metrics.json)
-- 隐藏 CUDA 后，auto 模式实测回退至 CPU。离线资源校验和六个当前基线单元测试通过。 [CPU 回退冒烟](../results/cpu-fallback-smoke/metrics.json) · [Pythia CPU 精度诊断](../results/pythia-cpu-precision-diagnostic.json)
-
-DistilGPT2 权重首次整文件请求进展缓慢，改用并行断点续传后完成，组装件的 SHA-256 与发行文件匹配。PromptCC 历史源码和本地结果移入归档，3 项原回归测试通过，两个全量历史 HTML 的 7,716 个图像引用可读取。
+[Pythia-14M 主运行](../results/golden-pythia/metrics.json) · [DistilGPT2 主运行](../results/golden-distilgpt2/metrics.json)
 
 ## 图表
 

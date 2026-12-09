@@ -27,13 +27,6 @@
 
 在项目根目录打开 PowerShell。每个代码块都直接调用项目的 Python，可以单独复制执行。
 
-### 小样本验证
-
-```powershell
-.\.venv\Scripts\python.exe -m experiments.golden_run --model pythia-14m --mode cache --prefill-length 16 --decode-steps 8 --sample-count 2
-.\.venv\Scripts\python.exe -m experiments.golden_run --model distilgpt2 --mode cache --prefill-length 16 --decode-steps 8 --sample-count 2
-```
-
 ### 完整测试与固定 Cache 样本
 
 ```powershell
@@ -42,14 +35,6 @@
 ```
 
 默认按模型和 UTC 时间创建新的结果目录。终端在结束时打印输出路径。也可用 `--output` 指定一个尚未创建的目录。
-
-### 核验两次已完成的运行
-
-项目中已有 `results/golden-pythia` 和 `results/golden-pythia-repeat` 时，可直接复制下面这一整条命令。核验读取已有结果并写出 `results/check-pythia-local.json`。核验自己的运行时，将两个输入路径替换为终端打印的结果目录。
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.verify_reproducibility results/golden-pythia results/golden-pythia-repeat --output results/check-pythia-local.json
-```
 
 ### 生成对比图与运行单元测试
 
@@ -87,3 +72,6 @@
 - [WikiText 数据集与任务评价机制](docs/WIKITEXT_EVALUATION.md)
 - [KV Cache 存储结构及未来错误注入接口说明](docs/KV_CACHE.md)
 - [Golden Run 基准实验报告](docs/GOLDEN_RUN.md)
+- [BF16 KV Cache 与权重单比特故障实验](docs/BF16_KV_FAULTS.md)
+- [DistilGPT2 K Cache 八位置逐位遍历实验](docs/DISTILGPT2_K_BIT_SWEEP.md)
+- [DistilGPT2 K/V Cache 故障对比实验](docs/DISTILGPT2_KV_BIT_COMPARISON.md)

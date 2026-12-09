@@ -1,7 +1,9 @@
-"""汇总 BF16 注入配对结果、冻结复核条件并绘制实测图。"""
+"""汇总三个配对指标并绘制 BF16 存储错误的控制变量结果。"""
 import argparse
 from collections import defaultdict
+import csv
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -9,200 +11,165 @@ import numpy as np
 from src.results_io import write_json
 
 
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+WINDOWS = ("common", "immediate")
+FIELDS = ("valid", "kl_sum", "top1_changes", "delta_nll_sum", "total")
 
 
-def read_rows(path):
-    with path.open(encoding="utf-8") as file:
-        return [json.loads(line) for line in file]
-
-
-def load_trials(directory):
-    config = read_json(directory / "config.json")
-    completed = read_json(directory / "completed.json")
-    rows = read_rows(directory / "baseline.jsonl")
-    baseline = {(row["block"], row["lane"]): row for row in rows}
-    trials = read_rows(directory / "trials.jsonl")
-    expected_per_sample = {
-        "smoke": 6, "screen": config["architecture"]["layers"] * 2 * 16,
-        "confirm": len(config["conditions"]),
-    }[config["stage"]]
-    expected = config["settings"]["sample_count"] * expected_per_sample
-    if not (len(trials) == completed["trials"] == expected):
-        raise ValueError(f"{directory}: 试验数量不符")
-    steps = config["settings"]["decode_steps"]
-    if len(baseline) != len(rows):
-        raise ValueError(f"{directory}: 基线存在重复行")
+def collect(directory):
+    config = json.loads((directory / "config.json").read_bytes())
+    complete = json.loads((directory / "completed.json").read_bytes())
+    fields = ("kind", "layer", "bit", "event")
+    plan = {tuple(item) for item in config["conditions"]}
+    batch_size = config["settings"]["batch_size"]
+    groups = defaultdict(list)
     seen = set()
-    for row in trials:
-        clean = baseline[row["block"], row["lane"]]
-        identifier = tuple(row[key] for key in ("sample", "layer", "kind", "bit"))
-        if identifier in seen or clean["sample"] != row["sample"]:
-            raise ValueError(f"{directory}: 试验重复或配对样本错误")
-        if not all(len(item[field]) == steps for item in (row, clean)
-                   for field in ("top1", "nll", "nonfinite_logits")):
-            raise ValueError(f"{directory}: 逐步记录长度不符")
-        if len(clean["target_ids"]) != steps or row["before_word"] ^ row["after_word"] != (1 << row["bit"]):
-            raise ValueError(f"{directory}: 目标数或注入位模式不符")
-        seen.add(identifier)
-        yield clean, row
+    batch_samples = {}
+    corrected = replayed = 0
+    with (directory / "trials.jsonl").open(encoding="utf-8") as file:
+        for line in file:
+            row = json.loads(line)
+            condition = tuple(row[key] for key in fields)
+            batch, starts = row["batch"], row["input_starts"]
+            if (not 0 <= batch < complete["batches"] or condition not in plan
+                or (condition, batch) in seen or len(starts) != batch_size
+                or starts != batch_samples.setdefault(batch, starts)):
+                raise ValueError(f"缺失或重复的配对条件 {condition}，批次 {batch}")
+            seen.add((condition, batch))
+            old, raw = row["old_words"], row["raw_words"]
+            expected = 1 if row["kind"] == "weight" else batch_size
+            if (len(old) != len(raw) or len(old) != expected
+                or len(old) != row["ecc_corrected_words"]
+                or any(a ^ b != 1 << row["bit"] for a, b in zip(old, raw))):
+                raise ValueError(f"注入或纠错计数异常 {condition}，批次 {batch}")
+            for window in WINDOWS:
+                if len(row[window]) != batch_size:
+                    raise ValueError(f"配对窗口数异常 {condition}，批次 {batch}")
+            groups[condition].append(row)
+            corrected += row["ecc_corrected_words"]
+            replayed += int(row["ecc_replayed"])
+    if len(seen) != len(plan) * complete["batches"] or complete["condition_count"] != len(plan):
+        raise ValueError("试验未覆盖完整的控制变量矩阵")
+    return config, complete, groups, corrected, replayed
 
 
-def summarize(pairs, bootstrap, seed):
-    # 每行对应一次注入，每列对应一个 Decode 步。无效位置仅进入异常率。
-    truth = np.asarray([clean["target_ids"] for clean, _ in pairs])
-    before = np.asarray([clean["top1"] for clean, _ in pairs])
-    after = np.asarray([[value if value is not None else -1 for value in fault["top1"]] for _, fault in pairs])
-    invalid = after == -1
-    valid = ~invalid
-    changed = valid & (before != after)
-    harms = valid & (before == truth) & (after != truth)
-    gains = valid & (before != truth) & (after == truth)
-    clean_nll = np.asarray([clean["nll"] for clean, _ in pairs])
-    fault_nll = np.asarray([fault["nll"] for _, fault in pairs], dtype=float)
-    delta_nll = np.where(valid, fault_nll - clean_nll, 0)
-    old_words = np.asarray([fault["before_word"] for _, fault in pairs])
-    new_words = np.asarray([fault["after_word"] for _, fault in pairs])
-    bit = np.asarray([fault["bit"] for _, fault in pairs])
+def summarize(rows, window, draws):
+    # 以共同权重地址所在的窗口批次为重采样单位，保留组内相关性。
+    values = np.array([np.sum([[entry[field] for field in FIELDS] for entry in row[window]], axis=0)
+                       for row in rows])
+    valid, kl, changes, nll, total = values.sum(axis=0)
+    log_ratio = nll / valid if valid else None
+    # 大幅损坏时可能超出浮点显示范围，仍保留可比较的对数 PPL 比。
+    def percent(log_value):
+        return 100 * math.expm1(log_value) if log_value < 700 else None
 
-    def ratio(numerator, denominator):
-        return float(numerator / denominator) if denominator else None
-
-    # 同一窗口的所有注入记录共同重采样，保留同一窗口内对照的相关性。
-    clusters = defaultdict(lambda: np.zeros(4))
-    for index, (_, fault) in enumerate(pairs):
-        clusters[fault["sample"]] += (
-            int(harms[index].sum()) - int(gains[index].sum()), delta_nll[index].sum(),
-            int(changed[index].sum()), int(valid[index].sum()),
-        )
-    values = np.asarray(list(clusters.values()))
     ci = {}
-    if len(values) > 1 and bootstrap:
-        rng = np.random.default_rng(seed)
-        totals = values[rng.integers(len(values), size=(bootstrap, len(values)))].sum(axis=1)
-        totals = totals[totals[:, 3] > 0]
-        if len(totals):
-            intervals = np.quantile(totals[:, :3] / totals[:, 3, None], [0.025, 0.975], axis=0).T.tolist()
-            ci = dict(zip(("error_delta", "mean_delta_nll", "top1_flip_rate"), intervals))
+    if len(values) >= 2 and valid:
+        samples = values[draws].sum(axis=1)
+        samples = samples[samples[:, 0] > 0]
+        if len(samples):
+            limits = np.quantile(samples[:, 1:4] / samples[:, :1], [0.025, 0.975], axis=0).T
+            ci = {
+                "kl": limits[0].tolist(), "top1_change_pct": (limits[1] * 100).tolist(),
+                "ppl_relative_pct": [percent(log_value) for log_value in limits[2]],
+            }
     return {
-        "trials": len(pairs), "windows": len(clusters), "target_pairs": int(truth.size),
-        "valid_pairs": int(valid.sum()), "invalid_pairs": int(invalid.sum()),
-        "invalid_trials": int(invalid.any(axis=1).sum()),
-        "invalid_cache_elements_after": int(((new_words & 0x7f80) == 0x7f80).sum()),
-        "zero_to_one_flips": int((((old_words >> bit) & 1) == 0).sum()),
-        "changed_trials": int(changed.any(axis=1).sum()), "changed_tokens": int(changed.sum()),
-        "correct_to_wrong": int(harms.sum()), "wrong_to_correct": int(gains.sum()),
-        "top1_flip_rate": ratio(changed.sum(), valid.sum()),
-        "error_delta": ratio(int(harms.sum()) - int(gains.sum()), valid.sum()),
-        "mean_delta_nll": ratio(delta_nll.sum(), valid.sum()),
-        "steps": [
-            {"step": step, "valid_pairs": int(denominator), "invalid_pairs": int(invalid[:, step].sum()),
-             "top1_flip_rate": ratio(changed[:, step].sum(), denominator),
-             "mean_delta_nll": ratio(delta_nll[:, step].sum(), denominator)}
-            for step, denominator in enumerate(valid.sum(axis=0))
-        ],
-        "ci95_by_window": ci,
+        "valid": int(valid), "total": int(total), "invalid": int(total - valid),
+        "invalid_trial_count": sum(entry["valid"] < entry["total"] for row in rows for entry in row[window]),
+        "kl": kl / valid if valid else None,
+        "top1_change_pct": 100 * changes / valid if valid else None,
+        "ppl_relative_pct": percent(log_ratio) if valid else None,
+        "log_ppl_ratio": log_ratio,
+        "ci95_by_address_batch": ci,
     }
 
 
-def build_summary(directory, bootstrap):
-    config = read_json(directory / "config.json")
-    pairs = list(load_trials(directory))
-    condition_groups, bit_groups = defaultdict(list), defaultdict(list)
-    for pair in pairs:
-        row = pair[1]
-        condition_groups[row["layer"], row["kind"], row["bit"]].append(pair)
-        bit_groups[row["bit"]].append(pair)
-    seed = 20261208
-    baseline = {clean["sample"]: clean for clean, _ in pairs}
-    total = sum(len(row["target_ids"]) for row in baseline.values())
-    hits = sum(a == b for row in baseline.values() for a, b in zip(row["target_ids"], row["top1"]))
-    return {
-        "config": config, "completed": read_json(directory / "completed.json"),
-        "baseline_top1": hits / total, "baseline_target_count": total, "bootstrap_resamples": bootstrap,
-        "bootstrap_seed": seed, "total": summarize(pairs, bootstrap, seed),
-        "by_condition": [
-            {"layer": layer, "kind": kind, "bit": bit, **summarize(group, bootstrap, seed)}
-            for (layer, kind, bit), group in sorted(condition_groups.items())
-        ],
-        "by_bit": [{"bit": bit, **summarize(group, bootstrap, seed)} for bit, group in sorted(bit_groups.items())],
-    }
+def build_summary(directory):
+    config, complete, groups, corrected, replayed = collect(directory)
+    batch_count = complete["batches"]
+    draws = np.random.default_rng(20261208).integers(batch_count, size=(2000, batch_count))
+    all_rows = []
+    for (kind, layer, bit, event), rows in sorted(groups.items()):
+        row = {
+            "kind": kind, "layer": layer, "bit": bit, "event": event,
+            "address_count": sum(len(item["old_words"]) for item in rows),
+            "zero_to_one_count": sum((word & (1 << bit)) == 0 for item in rows for word in item["old_words"]),
+        }
+        row.update({window: summarize(rows, window, draws) for window in WINDOWS})
+        all_rows.append(row)
+    return {"config": config, "completed": complete, "ecc_corrected_words": corrected,
+            "ecc_model_replays": replayed, "conditions": all_rows, "bootstrap_resamples": len(draws)}
 
 
-def select_conditions(screen):
-    if screen["config"]["stage"] != "screen":
-        raise ValueError("冻结条件须来自逐位筛查")
-    selected = []
-    for kind in ("key", "value"):
-        rows = [row for row in screen["by_condition"] if row["kind"] == kind and 7 <= row["bit"] <= 14]
-        # 优先看输出异常、正确变错数和 NLL 净增量。并列时取较小的层号和位号。
-        top = max(rows, key=lambda row: (
-            row["invalid_trials"], row["correct_to_wrong"],
-            row["mean_delta_nll"] if row["mean_delta_nll"] is not None else -np.inf,
-            -row["layer"], -row["bit"],
-        ))
-        selected.extend([[top["layer"], kind, bit] for bit in (top["bit"], 0, 15)])
-    return selected
+def export_csv(destination, summaries):
+    # CSV 中百分比为百分数，空字段表示无有效位置或数值超范围。
+    fields = ("model", "kind", "layer", "bit", "event", "window", "address_count", "zero_to_one_count",
+              "total", "valid", "invalid", "invalid_trial_count", "kl", "top1_change_pct", "ppl_relative_pct", "log_ppl_ratio")
+    with destination.open("w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        for result in summaries:
+            for row in result["conditions"]:
+                for window in WINDOWS:
+                    combined = {"model": result["config"]["settings"]["model"], "window": window, **row, **row[window]}
+                    writer.writerow({field: combined[field] for field in fields})
 
 
-def plot(screen, confirms, output):
-    # 热图按有效 token 对统计，保留相同色标以便对照 K 和 V。
+def plot(summaries, destination):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
-    figure, axes = plt.subplots(2, 2, figsize=(12, 6.8), layout="constrained")
-    vmax = max(1, max(100 * (row["top1_flip_rate"] or 0) for row in screen["by_condition"]))
-    colors = matplotlib.colormaps["magma"].with_extremes(bad="#cbd5e1")
-    for column, kind in enumerate(("key", "value")):
-        matrix = np.full((screen["config"]["architecture"]["layers"], 16), np.nan)
-        for row in screen["by_condition"]:
-            if row["kind"] == kind and row["top1_flip_rate"] is not None:
-                matrix[row["layer"], row["bit"]] = 100 * row["top1_flip_rate"]
-        axis = axes[0, column]
-        image = axis.imshow(matrix, aspect="auto", vmin=0, vmax=vmax, cmap=colors)
-        for layer, bit in zip(*np.where(~np.isfinite(matrix))):
-            axis.text(bit, layer, "N/A", ha="center", va="center", fontsize=7, color="#334155")
-        axis.set(title=f"Screen: {kind.upper()}", ylabel="Layer (0-based)", xlabel="BF16 bit (0 = LSB)")
-        axis.set_xticks(range(16))
-        axis.set_yticks(range(matrix.shape[0]))
-        axis.axvline(6.5, color="white", alpha=.65, linewidth=.7)
-        axis.axvline(14.5, color="white", alpha=.65, linewidth=.7)
-        figure.colorbar(image, ax=axis, label="Top-1 change (%)")
-    for axis, result in zip(axes[1], confirms):
-        for row in result["by_condition"]:
-            if 7 <= row["bit"] <= 14:
-                rates = [100 * step["top1_flip_rate"] if step["top1_flip_rate"] is not None else np.nan
-                         for step in row["steps"]]
-                axis.plot(range(1, len(rates) + 1), rates,
-                          label=f"{row['kind'].upper()} L{row['layer']} b{row['bit']}")
-        axis.set(title=f"Test: {result['config']['settings']['model']}",
-                 xlabel="Decode step (1-based)", ylabel="Top-1 change (%)")
-        axis.set(xlim=(1, 64), ylim=(0, 100))
-        axis.set_xticks((1, 16, 32, 48, 64))
-        axis.legend(frameon=False)
-        axis.grid(alpha=.25)
-    figure.savefig(output, dpi=160)
+    # 同一行使用相同坐标口径。层、时刻曲线分符号表示三个固定代表位。
+    figure, axes = plt.subplots(2, 3, figsize=(13, 6.7), layout="constrained", sharey=True)
+    palette = {"key": "#1166a9", "value": "#c14f2f", "weight": "#286c44"}
+    styles = {6: "--", 13: ":", 14: "-"}
+    for axes_row, result in zip(axes, summaries):
+        model = result["config"]["settings"]["model"]
+        data = result["conditions"]
+        selectors = (
+            ("bit", "BF16 bit", lambda row: row["layer"] == 2 and row["event"] == 144),
+            ("layer", "Transformer layer (0-based)", lambda row: row["event"] == 144),
+            ("event", "Fault after input token", lambda row: row["layer"] == 2),
+        )
+        for axis, (dimension, label, keep) in zip(axes_row, selectors):
+            for kind, color in palette.items():
+                for bit, style in ([(None, "-")] if dimension == "bit" else styles.items()):
+                    rows = sorted((row for row in data if row["kind"] == kind and keep(row)
+                                   and (bit is None or row["bit"] == bit)), key=lambda row: row[dimension])
+                    x = [row[dimension] for row in rows]
+                    y = [np.nan if row["common"]["top1_change_pct"] is None
+                         else row["common"]["top1_change_pct"] for row in rows]
+                    axis.plot(x, y, marker=".", color=color, linestyle=style)
+            axis.set(title=f"{model} · {dimension}", xlabel=label)
+            axis.grid(alpha=.25)
+            axis.set_yscale("symlog", linthresh=.15)
+            axis.set_ylim(-.03, 108)
+            axis.set_yticks((0, .1, 1, 10, 100), ("0", "0.1", "1", "10", "100"))
+            if dimension == "bit":
+                axis.set_xticks(range(0, 16))
+            if dimension == "event":
+                axis.set_xticks((2, 64, 128, 144))
+        axes_row[0].set_ylabel("Top-1 change on valid pairs (%)")
+    handles = [Line2D([], [], color=color, label=kind.upper()) for kind, color in palette.items()]
+    handles += [Line2D([], [], color="#444444", linestyle=style, label=f"bit {bit}")
+                for bit, style in styles.items()]
+    figure.legend(handles=handles, loc="outside lower center", ncol=6, frameon=False)
+    figure.savefig(destination, dpi=165)
     plt.close(figure)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("--freeze", type=Path)
-    parser.add_argument("--bootstrap", type=int, default=2000)
-    parser.add_argument("--confirm-summaries", type=Path, nargs=2)
-    parser.add_argument("--figure", type=Path)
+    parser.add_argument("directories", type=Path, nargs=2)
+    parser.add_argument("--csv", type=Path, required=True)
+    parser.add_argument("--figure", type=Path, required=True)
     args = parser.parse_args()
-    result = build_summary(args.directory, args.bootstrap)
-    write_json(args.directory / "summary.json", result)
-    if args.freeze:
-        write_json(args.freeze, select_conditions(result))
-    if args.figure:
-        if not args.confirm_summaries:
-            parser.error("--figure 需要两份 --confirm-summaries")
-        plot(result, [read_json(path) for path in args.confirm_summaries], args.figure)
+    summaries = [build_summary(directory) for directory in args.directories]
+    for directory, result in zip(args.directories, summaries):
+        write_json(directory / "summary.json", result)
+    export_csv(args.csv, summaries)
+    plot(summaries, args.figure)
 
 
 if __name__ == "__main__":

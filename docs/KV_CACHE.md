@@ -15,12 +15,9 @@ Transformers 4.57.6 在本实验中为 GPT-NeoX 和 GPT-2 都返回 `DynamicCach
 
 完整 Prompt 由一次 forward 读入，Attention 为每层生成整段 K/V。每次 Decode 接收一个真实 token 和上一轮返回的 `past_key_values`。Transformers 从已有缓存长度确定当前位置，生成新增 K/V 后沿序列轴追加，并返回累积后的 K/V 供当前 query 使用。增量循环检查 Prefill 层数和长度，以及每次 Decode 后长度是否增加 1。初批次还检查所有层的 K/V 序列轴与容器长度一致。 [GPT-NeoX Cache 更新](https://github.com/huggingface/transformers/blob/v4.57.6/src/transformers/models/gpt_neox/modeling_gpt_neox.py#L166) · [GPT-2 Cache 更新](https://github.com/huggingface/transformers/blob/v4.57.6/src/transformers/models/gpt2/modeling_gpt2.py#L313)
 
-## 实验接入
+## 存储故障实验接入
 
-- `CacheView.tensor(layer, kind)` 返回当前一层的实时 K 或 V 张量，四个轴保持原布局。保存坐标后应在每个事件中重新取张量，动态追加可能替换底层张量。
-- `CacheAddress(layer, kind, head, token, dimension, bit, batch=0)` 用零基索引指定缓存位。 `CacheView.read_bit(address)` 用与原浮点表示等宽的整数视图读取。FP32 位域为符号 31、指数 23–30、尾数 0–22。FP16 分别为 15、10–14、0–9。BF16 分别为 15、7–14、0–6。
-- `evaluate_cached(..., hook=...)` 将 `CacheHook` 传给 `incremental`。事件有 `after_prefill`、`before_decode`、`after_decode`，同时提供批内样本 ID 和步号。首个 Decode 编号为 0，Prefill 事件编号为 −1。自然解码实测当前值的读取点为 `before_decode`。
-- `StorageLayout` 描述形状、dtype 和字节顺序，`TensorCodec` 约定编码缓冲区的进入和返回方式，`DecodeStatus` 记录检测、纠正和不可纠正计数。事件处理方可用该契约串联存储实验与 Golden Run。
-- 注入对照使用 `cache_samples.jsonl` 匹配样本和真实目标。完整 logits 选用 `--save-logits` 落盘，未来可按样本和步计算 KL。
-
-已完成的 BF16 单比特注入及复跑命令见 [BF16 KV Cache 单比特注入实验报告](BF16_KV_FAULTS.md)。
+- `CacheView.tensor(layer, kind)` 返回实时 K/V 张量，轴为 `[batch, head, token, head_dim]`。动态追加缓存可能替换底层张量，注入时应重新读取目标层。
+- `experiments/kv_faults.py` 使用分块 Prefill，将注入边界放在第 2、64、128 和 144 个输入 token 处理后。每个故障分支从该边界的干净缓存副本开始，后续 Decode 继续逐 token 执行。
+- `src/storage_faults.py` 实现原始数据字和 SECDED(22,16) 两种存储格式。故障先进入编码后的存储字，再解码为 BF16 位模式，写回选定 K、V 或注意力输出投影权重。
+- `scripts/summarize_kv_faults.py` 在对齐的有效预测位置上汇总 KL 散度、Top-1 改变率及 PPL 相对变化率。正式配置、结果和复跑命令见 [BF16 存储单比特故障实验报告](BF16_KV_FAULTS.md)。

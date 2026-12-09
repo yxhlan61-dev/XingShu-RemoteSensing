@@ -1,8 +1,7 @@
-"""运行 BF16 KV Cache 单比特注入，保存可逐 token 配对的原始记录。"""
+"""在 BF16 编码存储字上注入任意指定数据位，配对读取真实下一 token。"""
 import argparse
+from copy import deepcopy
 from dataclasses import asdict, replace
-from itertools import batched
-import json
 from pathlib import Path
 import random
 from time import perf_counter
@@ -10,201 +9,213 @@ from time import perf_counter
 import torch
 
 from src.dataset_loader import load_split, sampled_spans
-from src.evaluator import make_batch, tensor_digest
-from src.inference import incremental
-from src.kv_cache import CacheAddress
-from src.metrics import score_tokens
+from src.kv_cache import CacheView
+from src.metrics import kl_divergence
 from src.model_loader import architecture, choose_device, configure_runtime, load_model, runtime_info
 from src.results_io import append_jsonl, write_json
 from src.settings import ROOT, Settings, read_config
+from src.storage_faults import flip_storage
 
 
-class BitFlip:
-    """首次 Decode 前，每条批内序列只翻转自己的一个 BF16 位。"""
-
-    def __init__(self, addresses):
-        self.addresses = addresses
-        self.words = None
-
-    def __call__(self, event, cache):
-        if event.phase != "before_decode" or event.step != 0:
-            return
-        if self.words is not None:
-            raise RuntimeError("同一批次重复触发注入")
-
-        # 每批使用同一层、同一 K/V。批次轴独立，所有下标均为零基。
-        first = self.addresses[0]
-        tensor = cache.tensor(first.layer, first.kind)
-        if tensor.dtype != torch.bfloat16 or tensor.shape[0] != len(self.addresses):
-            raise RuntimeError("注入要求 BF16 缓存且每条批内序列恰有一个地址")
-        if tuple(event.sample_ids) != tuple(range(len(self.addresses))):
-            raise RuntimeError("hook 的批次编号与地址表不一致")
-        for lane, address in enumerate(self.addresses):
-            if (address.layer, address.kind, address.batch) != (first.layer, first.kind, lane):
-                raise ValueError("批次内地址必须同层同 K/V，且各占一条序列")
-            if not all(0 <= index < bound for index, bound in zip(
-                (address.head, address.token, address.dimension, address.bit), (*tensor.shape[1:], 16)
-            )):
-                raise IndexError(f"无效的缓存地址 {address}")
-
-        axes = tuple(torch.tensor(values, device=tensor.device) for values in zip(*(
-            (a.batch, a.head, a.token, a.dimension) for a in self.addresses
-        )))
-        # 同宽 view 共享 K/V 存储。符号位掩码用 int16 的 -32768 表示。
-        words = tensor.view(torch.int16)
-        before = words[axes]
-        mask = torch.tensor([1 << a.bit if a.bit < 15 else -32768 for a in self.addresses],
-                            dtype=torch.int16, device=tensor.device)
-        words[axes] = before ^ mask
-        pairs = torch.stack((before, words[axes]), dim=1).tolist()
-        self.words = [(old & 0xffff, new & 0xffff) for old, new in pairs]
-        if any(old ^ new != 1 << a.bit for a, (old, new) in zip(self.addresses, self.words)):
-            raise RuntimeError("实际位模式变化不符合单比特翻转计划")
+EVENTS = (2, 64, 128, 144)
+PREFILL = 128
+TOTAL = 192
+ANCHOR_LAYER = 2
+ANCHOR_EVENT = 144
+FOCAL_BITS = (6, 13, 14)
+KINDS = ("key", "value", "weight")
 
 
-def sample_address(randomizer, shape, layer, kind):
-    # shape 为 [B, head, Prefill token, head_dim]，先抽逻辑元素再设置实验位。
-    head, token, dimension = (randomizer.randrange(bound) for bound in shape[1:])
-    return CacheAddress(layer, kind, head, token, dimension, bit=0)
+def conditions(layers):
+    # 逐位曲线固定层和注入时刻。选定三个位分别做逐层和逐时刻对照。
+    plan = set()
+    for kind in KINDS:
+        plan.update((kind, ANCHOR_LAYER, bit, ANCHOR_EVENT) for bit in range(16))
+        plan.update((kind, layer, bit, ANCHOR_EVENT) for layer in range(layers) for bit in FOCAL_BITS)
+        plan.update((kind, ANCHOR_LAYER, bit, event) for event in EVENTS for bit in FOCAL_BITS)
+    return sorted(plan)
 
 
-def predictions(logits, targets):
-    # 一个位置只要有非有限 logit，就标为无效。JSONL 用 null 表示缺失评分。
-    nll, top5, _ = score_tokens(logits, targets)
-    invalid = (~logits.isfinite()).sum(dim=-1).tolist()
+def passes(model, inputs, start, cache, checkpoints=None):
+    # Prefill 按同一组边界分块，Decode 保持每步 1 token。logits[:, i] 预测本次输入之后的 token。
+    stops = [end for end in EVENTS if start < end <= PREFILL]
+    stops.extend(range(max(PREFILL, start) + 1, TOTAL + 1))
+    logits = []
+    for stop in stops:
+        output = model(input_ids=inputs[:, start:stop], past_key_values=cache,
+                       use_cache=True, logits_to_keep=0)
+        cache = output.past_key_values
+        if CacheView(cache).length != stop:
+            raise RuntimeError(f"缓存长度与已消费 token 数不符，应为 {stop}")
+        logits.append(output.logits)
+        if checkpoints is not None and stop in EVENTS:
+            checkpoints[stop] = deepcopy(cache)
+        start = stop
+    return torch.cat(logits, dim=1)
+
+
+def weight_at(model, layer, coordinate):
+    # 两种模型统一选择注意力输出投影，坐标顺序为 (输出维, 输入维)。
+    row, column = coordinate
+    if model.config.model_type == "gpt_neox":
+        return model.gpt_neox.layers[layer].attention.dense.weight, (row, column)
+    return model.transformer.h[layer].attn.c_proj.weight, (column, row)
+
+
+def cache_axes(device, coordinates):
+    # coordinates 为每条序列的 (head, token, head_dim)，加上 batch 轴后作高级索引。
+    values = list(zip(*coordinates))
+    return (torch.arange(len(coordinates), device=device),
+            *(torch.tensor(axis, device=device) for axis in values))
+
+
+def score(clean, damaged, targets):
+    # 词表维为最后一轴。先筛除非有限的完整分布，再在同一批有效位置上计算三个指标。
+    valid = clean.isfinite().all(dim=-1) & damaged.isfinite().all(dim=-1)
+    clean_good, fault_good = clean[valid], damaged[valid]
+    label = targets[valid].unsqueeze(-1)
+    valid_count = valid.sum(dim=1)
+    packed = torch.zeros((*valid.shape, 3), dtype=torch.float64, device=clean.device)
+    if clean_good.numel():
+        kl = kl_divergence(clean_good, fault_good).double()
+        change = clean_good.argmax(dim=-1).ne(fault_good.argmax(dim=-1)).double()
+        golden_nll = -clean_good.float().log_softmax(dim=-1).gather(-1, label).flatten().double()
+        fault_nll = -fault_good.float().log_softmax(dim=-1).gather(-1, label).flatten().double()
+        values = torch.stack((kl, change, fault_nll - golden_nll), dim=-1)
+        if not bool(values.isfinite().all()):
+            raise RuntimeError("有限输出产生了不可表示的指标")
+        packed[valid] = values
     return [
-        {
-            "top1": [None if bad else token for token, bad in zip(ids, counts)],
-            "nll": [None if bad else loss for loss, bad in zip(losses, counts)],
-            "nonfinite_logits": counts,
-        }
-        for ids, losses, counts in zip(top5[:, :, 0].tolist(), nll.tolist(), invalid)
+        {"total": clean.shape[1], "valid": count, "kl_sum": kl, "top1_changes": int(change),
+         "delta_nll_sum": delta}
+        for count, (kl, change, delta) in zip(valid_count.tolist(), packed.sum(dim=1).tolist())
     ]
 
 
-def batch_plan(stage, sample_count, batch_size, layers, conditions):
-    if stage in ("smoke", "screen"):
-        bits = (0, 14, 15) if stage == "smoke" else tuple(range(16))
-        layer_range = range(1) if stage == "smoke" else range(layers)
-        for sample in range(sample_count):
-            variants = [(layer, kind, bits) for layer in layer_range for kind in ("key", "value")]
-            yield (sample,) * len(bits), len(bits), variants
-        return
-
-    # 尾批复制最后一个输入来保持批次形状，补齐的序列不进入统计。
-    for samples in batched(range(sample_count), batch_size):
-        padded = samples + (samples[-1],) * (batch_size - len(samples))
-        yield padded, len(samples), [(layer, kind, (bit,) * batch_size) for layer, kind, bit in conditions]
+def run_trial(model, inputs, cache, start, tensor, axes, data, value):
+    # 原位写回解码后的 BF16 字。KV 使用独立快照。共享权重须在任何退出路径恢复。
+    try:
+        tensor[axes] = value
+        return passes(model, inputs, start, cache)
+    finally:
+        tensor[axes] = data
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("smoke", "screen", "confirm"), required=True)
-    parser.add_argument("--model", choices=("pythia-14m", "distilgpt2"), required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--conditions", type=Path, help="confirm 阶段所用的冻结条件 JSON")
-    parser.add_argument("--sample-seed", type=int, default=42)
-    parser.add_argument("--fault-seed", type=int, default=20261207)
-    parser.add_argument("--device", default="cuda:0")
-    args = parser.parse_args()
-    if bool(args.conditions) != (args.stage == "confirm"):
-        parser.error("只有 confirm 阶段必须提供 --conditions")
-    count = {"smoke": 2, "screen": 12, "confirm": 100}[args.stage]
-    batch_size = 3 if args.stage == "smoke" else 16
-    model_config = "pythia" if args.model == "pythia-14m" else args.model
-    settings = Settings(**{
-        **read_config(ROOT / "configs/defaults.yaml"),
-        **read_config(ROOT / "configs" / f"{model_config}.yaml"),
-        "split": "test" if args.stage == "confirm" else "validation",
-        "dtype": "bf16", "device": args.device, "seed": args.sample_seed, "sample_count": count,
-        "batch_size": batch_size, "prefill_length": 128, "decode_steps": 64,
-    })
-    conditions = []
-    if args.conditions:
-        conditions = [tuple(row) for row in json.loads(args.conditions.read_text(encoding="utf-8"))]
-        if not conditions or len(set(conditions)) != len(conditions):
-            parser.error("冻结条件必须非空且唯一")
-
-    directory = args.output
-    directory.mkdir(parents=True, exist_ok=False)
-    started = perf_counter()
+@torch.inference_mode()
+def run(args):
+    config_name = "pythia" if args.model == "pythia-14m" else "distilgpt2"
+    settings = replace(Settings(**{
+        **read_config(ROOT / "configs" / "defaults.yaml"),
+        **read_config(ROOT / "configs" / f"{config_name}.yaml")
+    }), split=args.split, dtype="bf16", device=args.device, seed=args.sample_seed,
+        batch_size=args.batch_size, sample_count=args.batches * args.batch_size,
+        prefill_length=PREFILL, decode_steps=TOTAL - PREFILL)
     device = choose_device(settings.device)
     configure_runtime(settings.seed)
     model, tokenizer, model_asset = load_model(settings, device)
     info = architecture(model, tokenizer)
     settings.validate(model.config.max_position_embeddings, "cache")
-    for layer, kind, bit in conditions:
-        if not (0 <= layer < info["layers"] and kind in ("key", "value") and 0 <= bit < 16):
-            parser.error(f"无效的冻结条件 {(layer, kind, bit)}")
     stream, dataset_asset = load_split(settings.split, tokenizer)
-    spans = sampled_spans(len(stream.ids), settings.prefill_length, settings.decode_steps, count, settings.seed)
-    config = {
-        "settings": asdict(settings), "stage": args.stage, "fault_seed": args.fault_seed,
-        "conditions": conditions, "environment": runtime_info(device), "architecture": info,
+    spans = sampled_spans(len(stream.ids), PREFILL, TOTAL - PREFILL, settings.sample_count, settings.seed)
+    plan = conditions(info["layers"])
+    args.output.mkdir(parents=True, exist_ok=False)
+    write_json(args.output / "config.json", {
+        "settings": asdict(settings), "architecture": info, "environment": runtime_info(device),
         "model_revision": model_asset["revision"], "dataset_revision": dataset_asset["revision"],
-        "corpus_sha256": stream.text_sha256, "fault_phase": "before_decode", "fault_step": 0,
-    }
-    write_json(directory / "config.json", config)
+        "fault_seed": args.fault_seed, "event_after_input": EVENTS, "common_inputs": [145, 192],
+        "immediate_horizon": 16, "conditions": plan, "ecc": "SECDED(22,16)",
+        "storage_fault": "single payload bit", "weight_target": "attention output projection",
+    })
+    sampler = random.Random(args.fault_seed)
+    weight_coordinates = set()
+    started = perf_counter()
+    with (args.output / "trials.jsonl").open("w", encoding="utf-8") as file:
+        for batch in range(args.batches):
+            selected = spans[batch * args.batch_size:(batch + 1) * args.batch_size]
+            sequence = torch.stack([stream.ids[s.input_start:s.input_start + TOTAL + 1] for s in selected]).to(device)
+            inputs, targets = sequence[:, :-1].contiguous(), sequence[:, 1:].contiguous()
+            coordinates = [
+                (sampler.randrange(info["attention_heads"]), sampler.randrange(2),
+                 sampler.randrange(info["head_dimension"])) for _ in selected
+            ]
+            axes = cache_axes(device, coordinates)
+            # 不同窗口批次使用不同的权重坐标，同一批的所有处理固定该权重坐标。
+            width = info["hidden_size"]
+            coordinate = sampler.randrange(width), sampler.randrange(width)
+            while coordinate in weight_coordinates:
+                coordinate = sampler.randrange(width), sampler.randrange(width)
+            weight_coordinates.add(coordinate)
+            snapshots = {}
+            clean = passes(model, inputs, 0, None, snapshots)
+            if not bool(clean.isfinite().all()):
+                raise RuntimeError("同形状 BF16 无故障基线出现非有限输出")
+            for kind, layer, bit, event in plan:
+                cache = deepcopy(snapshots[event])
+                if kind == "weight":
+                    tensor, index = weight_at(model, layer, coordinate)
+                else:
+                    tensor, index = CacheView(cache).tensor(layer, kind), axes
+                if tensor.dtype != torch.bfloat16:
+                    raise RuntimeError(f"实验预期 BF16，收到 {tensor.dtype}")
+                # 同宽整数视图共享原存储，读取的是 BF16 数据字的位模式。
+                words = tensor.view(torch.int16)
+                old = words[index].clone()
+                altered, repaired = flip_storage(old, bit, encoded=True)
+                if not bool(((old.to(torch.int32) ^ altered.to(torch.int32)) & 0xffff).eq(1 << bit).all()):
+                    raise RuntimeError("实际写入的位模式与指定单比特不同")
+                fault = run_trial(model, inputs, cache, event, words, index, old, altered)
+                # 主比较复用同一组文本位置。另保留从故障后第一步起算的等长窗口。
+                immediate = slice(event, event + 16)
+                common = slice(144, TOTAL)
+                pairs = torch.cat((clean[:, immediate], clean[:, common]), dim=1)
+                observed = torch.cat((fault[:, :16], fault[:, 144 - event:]), dim=1)
+                truth = torch.cat((targets[:, immediate], targets[:, common]), dim=1)
+                near = score(pairs[:, :16], observed[:, :16], truth[:, :16])
+                late = score(pairs[:, 16:], observed[:, 16:], truth[:, 16:])
+                del fault, observed, pairs
+                # 同一份模型在首批选定条件实际读入纠正后的值并重跑，其余条件逐字验证恢复。
+                ecc_replayed = batch == 0 and layer == ANCHOR_LAYER and bit == 14 and event in (2, 144)
+                if ecc_replayed:
+                    cache = deepcopy(snapshots[event])
+                    if kind != "weight":
+                        words = CacheView(cache).tensor(layer, kind).view(torch.int16)
+                    protected = run_trial(model, inputs, cache, event, words, index, old, repaired)
+                    if not torch.equal(protected, clean[:, event:]):
+                        raise RuntimeError("SECDED 恢复后的推理与同形状无故障推理不同")
+                    del protected
+                append_jsonl(file, {
+                    "kind": kind, "layer": layer, "bit": bit, "event": event, "batch": batch,
+                    "coordinates": coordinate if kind == "weight" else coordinates,
+                    "input_starts": [s.input_start for s in selected],
+                    "old_words": old.reshape(-1).to(torch.int32).bitwise_and(0xffff).tolist(),
+                    "raw_words": altered.reshape(-1).to(torch.int32).bitwise_and(0xffff).tolist(),
+                    "ecc_corrected_words": old.numel(), "ecc_replayed": ecc_replayed,
+                    "immediate": near, "common": late,
+                })
+            file.flush()
+            print(f"{args.model}: {batch+1}/{args.batches} groups, {(batch+1)*len(plan)} batches, "
+                  f"{perf_counter()-started:.1f}s", flush=True)
+    write_json(args.output / "completed.json", {
+        "batches": args.batches, "condition_count": len(plan), "seconds": perf_counter() - started
+    })
 
-    blocks = batch_plan(args.stage, count, batch_size, info["layers"], conditions)
-    randomizer = random.Random(args.fault_seed)
-    processed = 0
-    # 两份记录以 (block, lane) 配对，输入起点与目标 ID 在同一次 forward 配置中固定。
-    with (directory / "baseline.jsonl").open("w", encoding="utf-8") as baseline_file, (
-        directory / "trials.jsonl"
-    ).open("w", encoding="utf-8") as trial_file:
-        for block, (sample_ids, valid_lanes, variants) in enumerate(blocks):
-            inputs, targets = make_batch(stream, [spans[index] for index in sample_ids], device)
-            lanes = tuple(range(len(sample_ids)))
-            clean = incremental(model, inputs, settings.prefill_length, lanes, inspect=block == 0)
-            before = predictions(clean.logits, targets)
-            if any(any(row["nonfinite_logits"]) for row in before):
-                raise RuntimeError("BF16 无故障基线出现非有限 logits")
-            if block == 0:
-                shape = clean.prefill_cache["layers"][0]["key"]["shape"]
-                if clean.decode_cache["sequence_length"] != sum((settings.prefill_length, settings.decode_steps)):
-                    raise RuntimeError("Decode 缓存长度不符")
-                original = tensor_digest(clean.logits.cpu())
-                sham = incremental(model, inputs, settings.prefill_length, lanes, hook=lambda event, cache: None)
-                control = {
-                    "clean_logits_sha256": original, "sham_logits_sha256": tensor_digest(sham.logits.cpu()),
-                    "prefill_cache": clean.prefill_cache, "decode_cache": clean.decode_cache,
-                }
-                control["sham_identical"] = control["clean_logits_sha256"] == control["sham_logits_sha256"]
-                write_json(directory / "control.json", control)
-                if not control["sham_identical"]:
-                    raise RuntimeError("无操作 hook 与无故障基线的 logits 不一致")
-                del sham
-            del clean
-            target_rows = targets.tolist()
-            for lane in range(valid_lanes):
-                sample = sample_ids[lane]
-                append_jsonl(baseline_file, {"block": block, "lane": lane, "sample": sample,
-                                            **asdict(spans[sample]), "target_ids": target_rows[lane], **before[lane]})
-            # 各 bit 共用元素地址。confirm 的指数位、符号位和尾数对照也复用地址。
-            elements = {}
-            for layer, kind, bits in variants:
-                addresses = []
-                for lane, (sample, bit) in enumerate(zip(sample_ids, bits)):
-                    key = sample, layer, kind
-                    if key not in elements:
-                        elements[key] = sample_address(randomizer, shape, layer, kind)
-                    addresses.append(replace(elements[key], batch=lane, bit=bit))
-                injector = BitFlip(addresses)
-                corrupted = incremental(model, inputs, settings.prefill_length, lanes, hook=injector)
-                after = predictions(corrupted.logits, targets)
-                for lane in range(valid_lanes):
-                    old, new = injector.words[lane]
-                    append_jsonl(trial_file, {"block": block, "lane": lane, "sample": sample_ids[lane],
-                                             **asdict(addresses[lane]), "before_word": old, "after_word": new,
-                                             **after[lane]})
-                processed += valid_lanes
-                del corrupted
-            baseline_file.flush()
-            trial_file.flush()
-            print(f"{args.model} {args.stage}: block {block + 1}, trials {processed}, {perf_counter()-started:.1f}s",
-                  flush=True)
-    write_json(directory / "completed.json", {"trials": processed, "elapsed_seconds": perf_counter() - started})
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=("pythia-14m", "distilgpt2"), required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--split", choices=("validation", "test"), default="test")
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batches", type=int, default=8)
+    parser.add_argument("--sample-seed", type=int, default=42)
+    parser.add_argument("--fault-seed", type=int, default=20261208)
+    args = parser.parse_args()
+    if min(args.batches, args.batch_size) < 1:
+        parser.error("批次数与批大小必须为正")
+    if args.output.exists():
+        parser.error("输出目录已存在，请选择新目录")
+    run(args)
 
 
 if __name__ == "__main__":

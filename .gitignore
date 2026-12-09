@@ -8,6 +8,7 @@ __pycache__/
 /datasets/wikitext-2-raw/*
 !/datasets/wikitext-2-raw/README.md
 /results/
+/archive/golden-run-support/
 /archive/promptcc-levir-cc/checkpoints/
 /archive/promptcc-levir-cc/datasets/
 /archive/promptcc-levir-cc/results/
